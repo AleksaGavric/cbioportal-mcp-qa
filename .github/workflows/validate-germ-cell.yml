@@ -1,0 +1,76 @@
+name: Validate germ-cell benchmark references
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Exact PR source commit
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  references:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.revision }}
+      - uses: actions/checkout@v6
+        with:
+          ref: 4bbfafefdb92917a6cc723430f80d72f7e6b1543
+          path: baseline
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Verify revision and install dependencies
+        env:
+          EXPECTED_REVISION: ${{ inputs.revision }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          uv sync --frozen --group dev
+      - name: Check new references and lint
+        run: |
+          uv run --frozen --group dev pytest tests/test_germ_cell_questions.py -q
+          uv run --frozen --group dev ruff check input/germ-cell/verify_reference.py tests/test_germ_cell_questions.py src/cbioportal_mcp_qa/report.py
+          uv run --frozen --group dev ruff format --check input/germ-cell/verify_reference.py tests/test_germ_cell_questions.py src/cbioportal_mcp_qa/report.py
+          curl -fL --retry 3 https://media.githubusercontent.com/media/cBioPortal/datahub/master/public/gct_msk_2016/data_clinical_patient.txt -o "$RUNNER_TEMP/patient.tsv"
+          curl -fL --retry 3 https://media.githubusercontent.com/media/cBioPortal/datahub/master/public/gct_msk_2016/data_clinical_sample.txt -o "$RUNNER_TEMP/sample.tsv"
+          uv run --frozen python input/germ-cell/verify_reference.py "$RUNNER_TEMP/patient.tsv" "$RUNNER_TEMP/sample.tsv"
+      - name: Compare all test outcomes to unchanged main
+        shell: bash
+        run: |
+          set +e
+          uv run --frozen --group dev pytest tests -q --junitxml="$RUNNER_TEMP/fixed.xml"
+          fixed_status=$?
+          (
+            cd baseline
+            PYTHONPATH="$PWD/src" ../.venv/bin/python -m pytest tests -q --junitxml="$RUNNER_TEMP/baseline.xml"
+          )
+          baseline_status=$?
+          set -e
+          test "$fixed_status" -le 1
+          test "$baseline_status" -le 1
+          uv run --frozen python - "$RUNNER_TEMP/fixed.xml" "$RUNNER_TEMP/baseline.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          def outcomes(path):
+              cases = ET.parse(path).getroot().findall('.//testcase')
+              return {(c.get('classname'), c.get('name')) for c in cases if c.find('failure') is not None or c.find('error') is not None}, len(cases)
+          fixed, fixed_count = outcomes(sys.argv[1])
+          baseline, baseline_count = outcomes(sys.argv[2])
+          print('Fixed failures:', sorted(fixed))
+          print('Baseline failures:', sorted(baseline))
+          assert fixed == baseline, 'New or changed full-suite failures'
+          assert fixed_count == baseline_count + 3, (fixed_count, baseline_count)
+          print('Three new tests pass; all original test failures match baseline.')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: germ-cell-test-outcomes-${{ matrix.os }}
+          path: ${{ runner.temp }}/*.xml
