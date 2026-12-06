@@ -12,6 +12,8 @@ jobs:
   references:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      UV_PYTHON: '3.13'
     strategy:
       fail-fast: false
       matrix:
