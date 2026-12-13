@@ -1,0 +1,97 @@
+name: Verify cross-study overlap and chromosome arm counts
+on:
+  push:
+    branches: [ci/validate-overlap-arms]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        change: [discovery]
+        include:
+          - change: discovery
+            revision: 1625c23107be8c9ebd7c2628759db2f54f28e9de
+            baseline: 4bbfafefdb92917a6cc723430f80d72f7e6b1543
+            added: 27
+    env:
+      UV_PYTHON: '3.13'
+      SOURCE: ${{ matrix.revision }}
+      ADDED: ${{ matrix.added }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.revision }}
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.baseline }}
+          path: baseline
+      - uses: astral-sh/setup-uv@v6
+      - name: Verify source and install locked environment
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE"
+          uv sync --frozen --group dev
+      - name: Discovery tests and formatting
+        if: matrix.change == 'discovery'
+        run: |
+          .venv/bin/python -m pytest tests/test_germ_cell*.py -q
+          .venv/bin/ruff check input/germ-cell tests/test_germ_cell*.py
+          .venv/bin/ruff format --check input/germ-cell tests/test_germ_cell*.py
+      - name: Verify public discovery and offline replay
+        if: matrix.change == 'discovery' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          tool=input/germ-cell/compare_cohorts.py
+          args=(discover --clinical-study msk_impact_50k_2026 --clinical-study gct_msk_2016 --clinical-study gct_msk_2020 --arm 12p)
+          for attempt in 1 2 3; do
+            if .venv/bin/python "$tool" --snapshot-dir "$RUNNER_TEMP/snapshot" "${args[@]}" > "$RUNNER_TEMP/live.json"; then break; fi
+            sleep 20
+          done
+          .venv/bin/python "$tool" --snapshot-dir "$RUNNER_TEMP/snapshot" --offline "${args[@]}" > "$RUNNER_TEMP/replay.json"
+          cmp "$RUNNER_TEMP/live.json" "$RUNNER_TEMP/replay.json"
+          .venv/bin/python - "$RUNNER_TEMP/live.json" <<'PY'
+          import json, sys
+          report = json.load(open(sys.argv[1]))
+          results = {s['study_id']: s['mediastinal_candidates'] for s in report['studies']}
+          print(results)
+          assert results['gct_msk_2020'] is None
+          assert results['gct_msk_2016']['distinct_patients'] == 22
+          r = results['msk_impact_50k_2026']
+          assert (r['samples'],r['distinct_patients'],r['patients_with_sem_specimens'],r['patients_with_nsgct_family_specimens']) == (71,67,11,56)
+          c, = [pair['counts'] for pair in report['overlap_review'] if pair['counts'] is not None]
+          assert (c['shared_selected_patient_ids'], c['matching_sample_and_patient_ids'], c['selected_in_both']) == (14,21,13)
+          assert (c['different_primary_site'], c['different_specimen_family'], c['outside_family']) == (2,1,6)
+          assert report['studies'][-1]['chromosome_arm']['by_family'] == {
+              'SEM': {'Gain':3,'Loss':2,'Unchanged':4,'missing':2},
+              'NSGCT': {'Gain':29,'Loss':6,'Unchanged':13,'missing':12}}
+          PY
+      - name: Compare full suite failures with unchanged base
+        shell: bash
+        run: |
+          set +e
+          .venv/bin/python -m pytest tests -q --junitxml="$RUNNER_TEMP/pr.xml"
+          pr=$?
+          (cd baseline && PYTHONPATH="$PWD/src" ../.venv/bin/python -m pytest tests -q --junitxml="$RUNNER_TEMP/base.xml")
+          base=$?
+          set -e
+          test "$pr" -le 1
+          test "$base" -le 1
+          .venv/bin/python - <<'PY'
+          import os, pathlib, xml.etree.ElementTree as ET
+          def results(name):
+              rows = ET.parse(pathlib.Path(os.environ['RUNNER_TEMP']) / name).findall('.//testcase')
+              return {(r.get('classname'),r.get('name')) for r in rows if r.find('failure') is not None or r.find('error') is not None},len(rows)
+          a,n = results('pr.xml')
+          b,m = results('base.xml')
+          print('PR:',n,a,'Baseline:',m,b)
+          assert a == b and n == m + int(os.environ['ADDED'])
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.os }}-${{ matrix.change }}
+          path: ${{ runner.temp }}/*.xml
